@@ -1,52 +1,35 @@
 import os
-import sys
-import time
+import random
 import argparse
-import torch
-import torch.optim as optim
-from torch.utils.tensorboard import SummaryWriter
 import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 from tqdm import tqdm
+import json
+from datetime import datetime
 
 from config import config
-from dataset import get_data_loaders, create_dummy_data
+from dataset import get_data_loaders, get_synthetic_loaders
 from unet import get_model
-from losses import get_loss_function, SegmentationMetrics
+from losses import get_loss_function
+from metrics import SegmentationMetrics, compute_all_metrics
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description='训练U-Net用于肺结节分割')
-    
-    parser.add_argument('--model', type=str, default='unet', 
-                        choices=['unet', 'attention_unet'],
-                        help='模型类型 (unet 或 attention_unet)')
-    parser.add_argument('--loss', type=str, default='dice',
-                        choices=['dice', 'focal', 'tversky', 'dice_bce', 'dice_focal', 'bce', 'ce'],
-                        help='损失函数类型')
-    parser.add_argument('--optimizer', type=str, default='Adam',
-                        choices=['Adam', 'SGD', 'AdamW'],
-                        help='优化器类型')
-    parser.add_argument('--scheduler', type=str, default='ReduceLROnPlateau',
-                        choices=['ReduceLROnPlateau', 'CosineAnnealingLR', 'StepLR', 'None'],
-                        help='学习率调度器')
-    
-    parser.add_argument('--epochs', type=int, default=config.EPOCHS, help='训练轮数')
-    parser.add_argument('--batch_size', type=int, default=config.BATCH_SIZE, help='批次大小')
-    parser.add_argument('--lr', type=float, default=config.LEARNING_RATE, help='学习率')
-    parser.add_argument('--weight_decay', type=float, default=config.WEIGHT_DECAY, help='权重衰减')
-    
-    parser.add_argument('--resume', type=str, default=None, help='恢复训练的检查点路径')
-    parser.add_argument('--save_dir', type=str, default=config.SAVE_DIR, help='模型保存目录')
-    parser.add_argument('--log_dir', type=str, default=config.LOG_DIR, help='日志保存目录')
-    
-    parser.add_argument('--create_dummy', action='store_true', help='创建虚拟数据用于测试')
-    parser.add_argument('--no_aug', action='store_true', help='禁用数据增强')
-    
-    return parser.parse_args()
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 class EarlyStopping:
-    def __init__(self, patience=20, min_delta=0.001, mode='max'):
+    def __init__(self, patience=10, min_delta=0, mode='max'):
         self.patience = patience
         self.min_delta = min_delta
         self.mode = mode
@@ -54,10 +37,10 @@ class EarlyStopping:
         self.best_score = None
         self.early_stop = False
         
-        if mode == 'max':
-            self.is_better = lambda score, best: score > best + min_delta
+        if self.mode == 'max':
+            self.is_better = lambda score, best: score > (best + self.min_delta)
         else:
-            self.is_better = lambda score, best: score < best - min_delta
+            self.is_better = lambda score, best: score < (best - self.min_delta)
     
     def __call__(self, score):
         if self.best_score is None:
@@ -78,10 +61,10 @@ class EarlyStopping:
 
 def train_epoch(model, dataloader, criterion, optimizer, device, epoch):
     model.train()
-    metrics = SegmentationMetrics()
-    running_loss = 0.0
+    metrics = SegmentationMetrics(num_classes=config.num_classes, smooth=config.dice_smooth)
+    total_loss = 0.0
     
-    pbar = tqdm(dataloader, desc=f'训练 Epoch {epoch+1}')
+    pbar = tqdm(dataloader, desc=f'Train Epoch {epoch}')
     for batch_idx, (images, masks) in enumerate(pbar):
         images = images.to(device)
         masks = masks.to(device)
@@ -94,181 +77,200 @@ def train_epoch(model, dataloader, criterion, optimizer, device, epoch):
         loss.backward()
         optimizer.step()
         
-        running_loss += loss.item() * images.size(0)
-        metrics.update(outputs, masks)
+        total_loss += loss.item() * images.size(0)
+        metrics.update(outputs, masks, from_logits=True)
         
-        pbar.set_postfix({'损失': f'{loss.item():.4f}'})
+        pbar.set_postfix({
+            'loss': f'{loss.item():.4f}',
+            'dice': f'{metrics.total_dice / (batch_idx + 1):.4f}'
+        })
     
-    epoch_loss = running_loss / len(dataloader.dataset)
-    epoch_metrics = metrics.get_metrics()
+    avg_loss = total_loss / len(dataloader.dataset)
+    epoch_metrics = metrics.compute()
     
-    return epoch_loss, epoch_metrics
+    return avg_loss, epoch_metrics
 
 
-def validate(model, dataloader, criterion, device, epoch):
+def validate(model, dataloader, criterion, device, epoch=None):
     model.eval()
-    metrics = SegmentationMetrics()
-    running_loss = 0.0
+    metrics = SegmentationMetrics(num_classes=config.num_classes, smooth=config.dice_smooth)
+    total_loss = 0.0
     
     with torch.no_grad():
-        pbar = tqdm(dataloader, desc=f'验证 Epoch {epoch+1}')
-        for images, masks in pbar:
+        desc = 'Val' if epoch is None else f'Val Epoch {epoch}'
+        pbar = tqdm(dataloader, desc=desc)
+        for batch_idx, (images, masks) in enumerate(pbar):
             images = images.to(device)
             masks = masks.to(device)
             
             outputs = model(images)
             loss = criterion(outputs, masks)
             
-            running_loss += loss.item() * images.size(0)
-            metrics.update(outputs, masks)
+            total_loss += loss.item() * images.size(0)
+            metrics.update(outputs, masks, from_logits=True)
             
-            pbar.set_postfix({'损失': f'{loss.item():.4f}'})
+            pbar.set_postfix({
+                'loss': f'{loss.item():.4f}',
+                'dice': f'{metrics.total_dice / (batch_idx + 1):.4f}'
+            })
     
-    epoch_loss = running_loss / len(dataloader.dataset)
-    epoch_metrics = metrics.get_metrics()
+    avg_loss = total_loss / len(dataloader.dataset)
+    epoch_metrics = metrics.compute()
     
-    return epoch_loss, epoch_metrics
+    return avg_loss, epoch_metrics
 
 
-def save_checkpoint(model, optimizer, scheduler, epoch, best_metric, save_path, is_best=False):
+def test(model, dataloader, device):
+    model.eval()
+    metrics = SegmentationMetrics(num_classes=config.num_classes, smooth=config.dice_smooth)
+    
+    all_outputs = []
+    all_masks = []
+    
+    with torch.no_grad():
+        for images, masks in tqdm(dataloader, desc='Test'):
+            images = images.to(device)
+            masks = masks.to(device)
+            
+            outputs = model(images)
+            metrics.update(outputs, masks, from_logits=True)
+            
+            all_outputs.append(outputs.cpu())
+            all_masks.append(masks.cpu())
+    
+    test_metrics = metrics.compute()
+    
+    return test_metrics, torch.cat(all_outputs), torch.cat(all_masks)
+
+
+def save_checkpoint(model, optimizer, scheduler, epoch, best_dice, filename):
     checkpoint = {
         'epoch': epoch,
         'model_state_dict': model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
-        'best_metric': best_metric,
+        'scheduler_state_dict': scheduler.state_dict() if scheduler else None,
+        'best_dice': best_dice
     }
-    
-    if scheduler is not None:
-        checkpoint['scheduler_state_dict'] = scheduler.state_dict()
-    
-    torch.save(checkpoint, save_path)
-    
-    if is_best:
-        best_path = os.path.join(os.path.dirname(save_path), 'best_model.pth')
-        torch.save(checkpoint, best_path)
-        print(f'保存最佳模型到 {best_path}')
-    
-    print(f'保存检查点到 {save_path}')
+    torch.save(checkpoint, filename)
+    print(f'Checkpoint saved: {filename}')
 
 
-def load_checkpoint(model, optimizer, scheduler, checkpoint_path, device):
-    print(f'从 {checkpoint_path} 加载检查点')
-    
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    
-    model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    
-    if scheduler is not None and 'scheduler_state_dict' in checkpoint:
-        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-    
-    start_epoch = checkpoint['epoch'] + 1
-    best_metric = checkpoint.get('best_metric', 0.0)
-    
-    print(f'已加载检查点，从epoch {start_epoch} 恢复训练')
-    
-    return start_epoch, best_metric
+def load_checkpoint(model, optimizer, scheduler, filename, device):
+    if os.path.exists(filename):
+        checkpoint = torch.load(filename, map_location=device)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if scheduler and checkpoint['scheduler_state_dict']:
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+        start_epoch = checkpoint['epoch'] + 1
+        best_dice = checkpoint['best_dice']
+        print(f'Checkpoint loaded: {filename} (Epoch {start_epoch})')
+        return start_epoch, best_dice
+    return 1, 0.0
 
 
-def main():
-    args = parse_args()
+def save_training_history(history, filepath):
+    with open(filepath, 'w') as f:
+        json.dump(history, f, indent=4)
+    print(f'Training history saved: {filepath}')
+
+
+def main(args):
+    print(f'Training started at: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
     
-    if args.create_dummy:
-        print('创建虚拟数据...')
-        create_dummy_data()
+    set_seed(config.seed)
     
-    if args.no_aug:
-        config.AUGMENTATION = False
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    config.device = device
+    print(f'Using device: {device}')
     
-    device = config.DEVICE
-    print(f'使用设备: {device}')
+    config.create_dirs()
     
-    print('加载数据...')
-    train_loader, val_loader, test_loader = get_data_loaders(
-        batch_size=args.batch_size
+    if args.use_synthetic:
+        print('Using synthetic data for testing...')
+        train_loader, val_loader, test_loader = get_synthetic_loaders(
+            num_train=args.synthetic_train,
+            num_val=args.synthetic_val,
+            num_test=args.synthetic_test
+        )
+    else:
+        train_loader, val_loader, test_loader = get_data_loaders()
+    
+    print(f'Train samples: {len(train_loader.dataset)}')
+    print(f'Val samples: {len(val_loader.dataset)}')
+    print(f'Test samples: {len(test_loader.dataset)}')
+    
+    model = get_model(
+        model_type=args.model_type,
+        n_channels=config.input_channels,
+        n_classes=config.num_classes
+    ).to(device)
+    
+    print(f'Model: {args.model_type}')
+    print(f'Parameters: {sum(p.numel() for p in model.parameters())}')
+    
+    criterion = get_loss_function(
+        loss_type=args.loss_type,
+        smooth=config.dice_smooth,
+        from_logits=True,
+        num_classes=config.num_classes
     )
     
-    if train_loader is None or val_loader is None:
-        print('错误: 训练集或验证集为空，请确保数据目录结构正确')
-        print('数据目录结构应为:')
-        print('  data/')
-        print('    train/')
-        print('      images/')
-        print('      masks/')
-        print('    val/')
-        print('      images/')
-        print('      masks/')
-        print('    test/')
-        print('      images/')
-        print('      masks/')
-        print('\n可以使用 --create_dummy 参数创建虚拟数据进行测试')
-        sys.exit(1)
+    optimizer = optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        weight_decay=config.weight_decay
+    )
     
-    print(f'训练集样本数: {len(train_loader.dataset)}')
-    print(f'验证集样本数: {len(val_loader.dataset)}')
-    if test_loader:
-        print(f'测试集样本数: {len(test_loader.dataset)}')
+    scheduler = ReduceLROnPlateau(
+        optimizer,
+        mode='max',
+        factor=0.5,
+        patience=5,
+        verbose=True
+    )
     
-    print(f'\n创建模型: {args.model}')
-    model = get_model(args.model, n_channels=config.NUM_CHANNELS, n_classes=config.NUM_CLASSES)
-    model = model.to(device)
+    early_stopping = EarlyStopping(
+        patience=config.early_stopping_patience,
+        mode='max'
+    )
     
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f'模型参数量: {total_params:,}')
-    
-    print(f'\n创建优化器: {args.optimizer}')
-    if args.optimizer == 'Adam':
-        optimizer = optim.Adam(model.parameters(), lr=args.lr, 
-                               betas=config.BETAS, weight_decay=args.weight_decay)
-    elif args.optimizer == 'SGD':
-        optimizer = optim.SGD(model.parameters(), lr=args.lr,
-                              momentum=config.MOMENTUM, weight_decay=args.weight_decay)
-    elif args.optimizer == 'AdamW':
-        optimizer = optim.AdamW(model.parameters(), lr=args.lr,
-                                weight_decay=args.weight_decay)
-    
-    print(f'创建学习率调度器: {args.scheduler}')
-    scheduler = None
-    if args.scheduler == 'ReduceLROnPlateau':
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='max', factor=config.FACTOR, patience=config.PATIENCE, verbose=True
-        )
-    elif args.scheduler == 'CosineAnnealingLR':
-        scheduler = optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=args.epochs, eta_min=1e-6
-        )
-    elif args.scheduler == 'StepLR':
-        scheduler = optim.lr_scheduler.StepLR(
-            optimizer, step_size=30, gamma=0.1
-        )
-    
-    print(f'\n创建损失函数: {args.loss}')
-    criterion = get_loss_function(args.loss)
-    
-    start_epoch = 0
+    start_epoch = 1
     best_dice = 0.0
     
-    if args.resume:
-        start_epoch, best_dice = load_checkpoint(model, optimizer, scheduler, args.resume, device)
-    
-    print(f'\n创建日志目录: {args.log_dir}')
-    os.makedirs(args.log_dir, exist_ok=True)
-    writer = SummaryWriter(args.log_dir)
-    
-    print(f'\n创建模型保存目录: {args.save_dir}')
-    os.makedirs(args.save_dir, exist_ok=True)
-    
-    if config.EARLY_STOPPING:
-        early_stopping = EarlyStopping(
-            patience=config.EARLY_STOPPING_PATIENCE,
-            min_delta=config.MIN_DELTA,
-            mode='max'
+    if args.resume and os.path.exists(config.last_model_path):
+        start_epoch, best_dice = load_checkpoint(
+            model, optimizer, scheduler,
+            config.last_model_path, device
         )
     
-    print(f'\n开始训练，共 {args.epochs} 轮...')
-    print('='*60)
+    history = {
+        'train_loss': [],
+        'val_loss': [],
+        'train_dice': [],
+        'val_dice': [],
+        'train_iou': [],
+        'val_iou': [],
+        'learning_rate': [],
+        'best_dice': 0.0,
+        'best_epoch': 0
+    }
     
-    for epoch in range(start_epoch, args.epochs):
+    if os.path.exists(os.path.join(config.checkpoint_dir, 'history.json')):
+        with open(os.path.join(config.checkpoint_dir, 'history.json'), 'r') as f:
+            history = json.load(f)
+    
+    print(f'Starting training from epoch {start_epoch}')
+    
+    for epoch in range(start_epoch, config.num_epochs + 1):
+        print(f'\n{"="*50}')
+        print(f'Epoch {epoch}/{config.num_epochs}')
+        print(f'{"="*50}')
+        
+        current_lr = optimizer.param_groups[0]['lr']
+        print(f'Learning rate: {current_lr}')
+        history['learning_rate'].append(current_lr)
+        
         train_loss, train_metrics = train_epoch(
             model, train_loader, criterion, optimizer, device, epoch
         )
@@ -277,68 +279,89 @@ def main():
             model, val_loader, criterion, device, epoch
         )
         
-        current_lr = optimizer.param_groups[0]['lr']
+        print(f'\nTrain Loss: {train_loss:.4f}, Dice: {train_metrics["dice"]:.4f}, IoU: {train_metrics["iou"]:.4f}')
+        print(f'Val   Loss: {val_loss:.4f}, Dice: {val_metrics["dice"]:.4f}, IoU: {val_metrics["iou"]:.4f}')
         
-        print(f'\nEpoch {epoch+1}/{args.epochs} 结果:')
-        print(f'  训练损失: {train_loss:.4f}')
-        print(f'  验证损失: {val_loss:.4f}')
-        print(f'  训练Dice: {train_metrics.get("dice", 0):.4f}')
-        print(f'  验证Dice: {val_metrics.get("dice", 0):.4f}')
-        print(f'  验证IoU: {val_metrics.get("iou", 0):.4f}')
-        print(f'  当前学习率: {current_lr:.2e}')
+        history['train_loss'].append(train_loss)
+        history['val_loss'].append(val_loss)
+        history['train_dice'].append(train_metrics['dice'])
+        history['val_dice'].append(val_metrics['dice'])
+        history['train_iou'].append(train_metrics['iou'])
+        history['val_iou'].append(val_metrics['iou'])
         
-        for name, value in train_metrics.items():
-            writer.add_scalar(f'Train/{name}', value, epoch)
-        for name, value in val_metrics.items():
-            writer.add_scalar(f'Val/{name}', value, epoch)
-        writer.add_scalar('Train/Loss', train_loss, epoch)
-        writer.add_scalar('Val/Loss', val_loss, epoch)
-        writer.add_scalar('Learning Rate', current_lr, epoch)
+        scheduler.step(val_metrics['dice'])
         
-        current_dice = val_metrics.get('dice', 0)
-        is_best = current_dice > best_dice
-        if is_best:
-            best_dice = current_dice
-            print(f'  最佳Dice系数更新: {best_dice:.4f}')
+        if val_metrics['dice'] > best_dice:
+            best_dice = val_metrics['dice']
+            history['best_dice'] = best_dice
+            history['best_epoch'] = epoch
+            save_checkpoint(
+                model, optimizer, scheduler,
+                epoch, best_dice, config.best_model_path
+            )
+            print(f'New best model! Dice: {best_dice:.4f}')
         
-        if (epoch + 1) % config.SAVE_EVERY == 0 or is_best:
-            save_path = os.path.join(args.save_dir, f'checkpoint_epoch_{epoch+1}.pth')
-            save_checkpoint(model, optimizer, scheduler, epoch, best_dice, save_path, is_best)
-        
-        if scheduler is not None:
-            if args.scheduler == 'ReduceLROnPlateau':
-                scheduler.step(current_dice)
-            else:
-                scheduler.step()
-        
-        if config.EARLY_STOPPING:
-            if early_stopping(current_dice):
-                print(f'\n早停触发，在epoch {epoch+1} 停止训练')
-                break
-        
-        print('='*60)
-    
-    writer.close()
-    
-    print(f'\n训练完成!')
-    print(f'最佳验证Dice系数: {best_dice:.4f}')
-    
-    if test_loader:
-        print('\n在测试集上评估...')
-        best_model_path = os.path.join(args.save_dir, 'best_model.pth')
-        if os.path.exists(best_model_path):
-            checkpoint = torch.load(best_model_path, map_location=device)
-            model.load_state_dict(checkpoint['model_state_dict'])
-        
-        test_loss, test_metrics = validate(
-            model, test_loader, criterion, device, args.epochs - 1
+        save_checkpoint(
+            model, optimizer, scheduler,
+            epoch, best_dice, config.last_model_path
         )
         
-        print(f'\n测试集结果:')
-        print(f'  损失: {test_loss:.4f}')
-        for name, value in test_metrics.items():
-            print(f'  {name}: {value:.4f}')
+        save_training_history(history, os.path.join(config.checkpoint_dir, 'history.json'))
+        
+        if early_stopping(val_metrics['dice']):
+            print(f'\nEarly stopping triggered. Best Dice: {best_dice:.4f}')
+            break
+    
+    print(f'\n{"="*50}')
+    print('Training completed!')
+    print(f'{"="*50}')
+    print(f'Best Dice: {history["best_dice"]:.4f} at epoch {history["best_epoch"]}')
+    
+    if len(test_loader.dataset) > 0:
+        print('\nRunning final evaluation on test set...')
+        best_checkpoint = torch.load(config.best_model_path, map_location=device)
+        model.load_state_dict(best_checkpoint['model_state_dict'])
+        
+        test_metrics, _, _ = test(model, test_loader, device)
+        
+        print(f'\nTest Results:')
+        print(f'  Dice:     {test_metrics["dice"]:.4f}')
+        print(f'  IoU:      {test_metrics["iou"]:.4f}')
+        print(f'  Accuracy: {test_metrics["accuracy"]:.4f}')
+        print(f'  Precision:{test_metrics["precision"]:.4f}')
+        print(f'  Recall:   {test_metrics["recall"]:.4f}')
+        
+        if config.num_classes > 1:
+            print(f'\nPer-class metrics:')
+            for cls in range(config.num_classes):
+                print(f'  Class {cls}: Dice={test_metrics["class_dice"][cls]:.4f}, IoU={test_metrics["class_iou"][cls]:.4f}')
+        
+        test_results_path = os.path.join(config.result_dir, 'test_results.json')
+        with open(test_results_path, 'w') as f:
+            json.dump(test_metrics, f, indent=4, default=str)
+        print(f'\nTest results saved: {test_results_path}')
+    
+    print(f'\nTraining finished at: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description='Train U-Net for lung nodule segmentation')
+    parser.add_argument('--model_type', type=str, default='unet', 
+                        choices=['unet', 'attention_unet'],
+                        help='Model type (unet or attention_unet)')
+    parser.add_argument('--loss_type', type=str, default='combined',
+                        choices=['dice', 'focal', 'tversky', 'combined'],
+                        help='Loss function type')
+    parser.add_argument('--use_synthetic', action='store_true',
+                        help='Use synthetic data for testing')
+    parser.add_argument('--synthetic_train', type=int, default=500,
+                        help='Number of synthetic training samples')
+    parser.add_argument('--synthetic_val', type=int, default=100,
+                        help='Number of synthetic validation samples')
+    parser.add_argument('--synthetic_test', type=int, default=100,
+                        help='Number of synthetic test samples')
+    parser.add_argument('--resume', action='store_true',
+                        help='Resume training from last checkpoint')
+    
+    args = parser.parse_args()
+    main(args)
