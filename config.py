@@ -1,65 +1,48 @@
 import os
-import torch
 
 class Config:
-    # 项目路径
-    ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-    DATA_DIR = os.path.join(ROOT_DIR, 'data')
-    TRAIN_DIR = os.path.join(DATA_DIR, 'train')
-    VAL_DIR = os.path.join(DATA_DIR, 'val')
-    TEST_DIR = os.path.join(DATA_DIR, 'test')
-    SAVE_DIR = os.path.join(ROOT_DIR, 'saved_models')
-    LOG_DIR = os.path.join(ROOT_DIR, 'logs')
-    
-    # 图像参数
-    IMAGE_SIZE = 256
-    NUM_CHANNELS = 1  
-    NUM_CLASSES = 2  
-    
-    # 训练参数
-    BATCH_SIZE = 8
-    EPOCHS = 100
-    LEARNING_RATE = 1e-4
-    WEIGHT_DECAY = 1e-5
-    
-    # 优化器参数
-    OPTIMIZER = 'Adam'
-    BETAS = (0.9, 0.999)
-    MOMENTUM = 0.9
-    
-    # 学习率调度
-    SCHEDULER = 'ReduceLROnPlateau'
-    PATIENCE = 10
-    FACTOR = 0.5
-    
-    # 数据增强
-    AUGMENTATION = True
-    ROTATION_RANGE = 15
-    WIDTH_SHIFT_RANGE = 0.1
-    HEIGHT_SHIFT_RANGE = 0.1
-    HORIZONTAL_FLIP = True
-    VERTICAL_FLIP = False
-    
-    # 设备
-    DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
-    # 模型保存
-    SAVE_BEST_ONLY = True
-    SAVE_EVERY = 10
-    
-    # 早停
-    EARLY_STOPPING = True
-    EARLY_STOPPING_PATIENCE = 20
-    MIN_DELTA = 0.001
-    
     def __init__(self):
-        self._create_dirs()
-    
-    def _create_dirs(self):
-        dirs = [self.DATA_DIR, self.TRAIN_DIR, self.VAL_DIR, 
-                self.TEST_DIR, self.SAVE_DIR, self.LOG_DIR]
-        for d in dirs:
-            if not os.path.exists(d):
-                os.makedirs(d)
+        self.project_dir = os.path.dirname(os.path.abspath(__file__))
+        
+        self.data_dir = os.path.join(self.project_dir, 'data')
+        self.train_dir = os.path.join(self.data_dir, 'train')
+        self.val_dir = os.path.join(self.data_dir, 'val')
+        self.test_dir = os.path.join(self.data_dir, 'test')
+        
+        self.checkpoint_dir = os.path.join(self.project_dir, 'checkpoints')
+        self.result_dir = os.path.join(self.project_dir, 'results')
+        
+        self.image_size = (256, 256)
+        self.input_channels = 1
+        self.num_classes = 2
+        
+        self.batch_size = 4
+        self.num_epochs = 100
+        self.learning_rate = 1e-4
+        self.weight_decay = 1e-5
+        
+        self.use_augmentation = True
+        self.augmentation_prob = 0.5
+        
+        self.dice_smooth = 1e-6
+        self.use_class_weights = True
+        self.class_weights = [1.0, 10.0]
+        
+        self.early_stopping_patience = 15
+        self.save_best_only = True
+        
+        self.model_name = 'unet_lung_nodule'
+        self.best_model_path = os.path.join(self.checkpoint_dir, 'best_model.pth')
+        self.last_model_path = os.path.join(self.checkpoint_dir, 'last_model.pth')
+        
+        self.seed = 42
+        self.device = None
+        
+    def create_dirs(self):
+        os.makedirs(self.train_dir, exist_ok=True)
+        os.makedirs(self.val_dir, exist_ok=True)
+        os.makedirs(self.test_dir, exist_ok=True)
+        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        os.makedirs(self.result_dir, exist_ok=True)
 
 config = Config()
