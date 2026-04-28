@@ -5,13 +5,34 @@ import numpy as np
 from config import config
 
 
-def dice_coefficient(output, target, smooth=1.0, threshold=0.5):
-    output = torch.sigmoid(output) if output.shape[1] > 1 else torch.sigmoid(output)
+def _format_output_target(output, target, threshold=0.5):
+    is_multiclass = output.shape[1] > 1
     
-    if output.shape[1] > 1:
+    if is_multiclass:
         output = torch.argmax(output, dim=1, keepdim=True)
+        
+        if target.shape[1] > 1:
+            target = torch.argmax(target, dim=1, keepdim=True)
+        
+        target = target.long()
+        output = output.float()
+        target = target.float()
     else:
+        output = torch.sigmoid(output)
         output = (output > threshold).float()
+        
+        if len(target.shape) > len(output.shape):
+            target = target.squeeze(1) if target.shape[1] == 1 else target.argmax(dim=1, keepdim=True)
+        elif len(target.shape) < len(output.shape):
+            target = target.unsqueeze(1)
+        
+        target = target.float()
+    
+    return output, target
+
+
+def dice_coefficient(output, target, smooth=1.0, threshold=0.5):
+    output, target = _format_output_target(output, target, threshold)
     
     output = output.view(-1)
     target = target.view(-1)
@@ -21,12 +42,7 @@ def dice_coefficient(output, target, smooth=1.0, threshold=0.5):
 
 
 def iou_score(output, target, smooth=1.0, threshold=0.5):
-    output = torch.sigmoid(output) if output.shape[1] > 1 else torch.sigmoid(output)
-    
-    if output.shape[1] > 1:
-        output = torch.argmax(output, dim=1, keepdim=True)
-    else:
-        output = (output > threshold).float()
+    output, target = _format_output_target(output, target, threshold)
     
     output = output.view(-1)
     target = target.view(-1)
@@ -38,24 +54,14 @@ def iou_score(output, target, smooth=1.0, threshold=0.5):
 
 
 def accuracy(output, target, threshold=0.5):
-    output = torch.sigmoid(output) if output.shape[1] > 1 else torch.sigmoid(output)
-    
-    if output.shape[1] > 1:
-        output = torch.argmax(output, dim=1, keepdim=True)
-    else:
-        output = (output > threshold).float()
+    output, target = _format_output_target(output, target, threshold)
     
     correct = (output == target).float()
     return correct.mean()
 
 
 def precision(output, target, threshold=0.5, smooth=1e-6):
-    output = torch.sigmoid(output) if output.shape[1] > 1 else torch.sigmoid(output)
-    
-    if output.shape[1] > 1:
-        output = torch.argmax(output, dim=1, keepdim=True)
-    else:
-        output = (output > threshold).float()
+    output, target = _format_output_target(output, target, threshold)
     
     output = output.view(-1)
     target = target.view(-1)
@@ -68,12 +74,7 @@ def precision(output, target, threshold=0.5, smooth=1e-6):
 
 
 def recall(output, target, threshold=0.5, smooth=1e-6):
-    output = torch.sigmoid(output) if output.shape[1] > 1 else torch.sigmoid(output)
-    
-    if output.shape[1] > 1:
-        output = torch.argmax(output, dim=1, keepdim=True)
-    else:
-        output = (output > threshold).float()
+    output, target = _format_output_target(output, target, threshold)
     
     output = output.view(-1)
     target = target.view(-1)
@@ -92,12 +93,13 @@ def f1_score(output, target, threshold=0.5, smooth=1e-6):
 
 
 class DiceLoss(nn.Module):
-    def __init__(self, smooth=1.0, exponent=1):
+    def __init__(self, smooth=1.0, exponent=1, reduction='mean'):
         super().__init__()
         self.smooth = smooth
         self.exponent = exponent
+        self.reduction = reduction
     
-    def forward(self, output, target):
+    def _compute_per_sample_loss(self, output, target):
         if output.shape[1] > 1:
             output = torch.softmax(output, dim=1)
             target_one_hot = torch.zeros_like(output)
@@ -111,32 +113,62 @@ class DiceLoss(nn.Module):
         target = target.view(target.shape[0], -1)
         
         intersection = (output * target).sum(dim=1)
-        return 1 - (2. * intersection + self.smooth) / (
+        loss = 1 - (2. * intersection + self.smooth) / (
             output.pow(self.exponent).sum(dim=1) + 
             target.pow(self.exponent).sum(dim=1) + self.smooth
         )
+        
+        return loss
+    
+    def forward(self, output, target):
+        loss = self._compute_per_sample_loss(output, target)
+        
+        if self.reduction == 'mean':
+            return loss.mean()
+        elif self.reduction == 'sum':
+            return loss.sum()
+        else:
+            return loss
     
     def mean(self, output, target):
-        return self.forward(output, target).mean()
+        return self._compute_per_sample_loss(output, target).mean()
 
 
 class FocalLoss(nn.Module):
-    def __init__(self, alpha=0.25, gamma=2.0, reduction='mean'):
+    def __init__(self, alpha=0.25, gamma=2.0, reduction='mean', eps=1e-7):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
         self.reduction = reduction
+        self.eps = eps
     
     def forward(self, output, target):
         if output.shape[1] > 1:
-            ce_loss = F.cross_entropy(output, target.long().squeeze(1), reduction='none')
-            pt = torch.exp(-ce_loss)
-            focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
+            target = target.long().squeeze(1)
+            
+            log_pt = F.log_softmax(output, dim=1)
+            log_pt = log_pt.gather(1, target.unsqueeze(1)).squeeze(1)
+            
+            pt = torch.exp(log_pt.clamp(max=80.0))
+            pt = pt.clamp(min=self.eps, max=1.0 - self.eps)
+            
+            log_pt = pt.log()
+            ce_loss = -log_pt
         else:
             target = target.view_as(output)
-            logpt = F.binary_cross_entropy_with_logits(output, target, reduction='none')
-            pt = torch.exp(-logpt)
-            focal_loss = self.alpha * (1 - pt) ** self.gamma * logpt
+            
+            log_pt = F.logsigmoid(output)
+            log_pt_neg = F.logsigmoid(-output)
+            
+            log_pt = target * log_pt + (1 - target) * log_pt_neg
+            pt = torch.exp(log_pt.clamp(max=80.0))
+            pt = pt.clamp(min=self.eps, max=1.0 - self.eps)
+            
+            log_pt = pt.log()
+            ce_loss = -log_pt
+        
+        focal_weight = (1 - pt) ** self.gamma
+        focal_loss = self.alpha * focal_weight * ce_loss
         
         if self.reduction == 'mean':
             return focal_loss.mean()
