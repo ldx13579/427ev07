@@ -84,7 +84,8 @@ def run_active_learning_cycle(
     num_mc_samples=10,
     select_top_k=None,
     select_percentile=80,
-    num_classes=2
+    num_classes=2,
+    foreground_only=True
 ):
     print("\n" + "="*60)
     print("Active Learning: Uncertainty Estimation")
@@ -93,7 +94,8 @@ def run_active_learning_cycle(
     estimator = MonteCarloUncertaintyEstimator(
         model,
         num_classes=num_classes,
-        num_mc_samples=num_mc_samples
+        num_mc_samples=num_mc_samples,
+        use_both_branches=True
     )
     
     all_samples_info = []
@@ -110,44 +112,39 @@ def run_active_learning_cycle(
             
             images = images.to(device)
             
-            mean_probs, entropy, var_probs = estimator.estimate(images)
+            results = estimator.estimate(images, return_all_probs=False)
             
-            if num_classes == 2 and mean_probs.size(1) == 1:
-                foreground_mask = (mean_probs > 0.5).float()
-            else:
-                foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
+            mean_probs = results['mean_probs']
+            entropy = results['entropy']
+            var_probs = results['variance']
             
-            nodule_entropy = entropy * foreground_mask
+            uncertainty_info = estimator.estimate_uncertainty_from_results(
+                results, 
+                foreground_only=foreground_only
+            )
             
-            for i in range(images.size(0)):
-                sample_entropy = nodule_entropy[i]
-                valid_entropy = sample_entropy[sample_entropy > 0]
-                
-                if valid_entropy.numel() > 0:
-                    avg_entropy = valid_entropy.mean().item()
-                    max_entropy = valid_entropy.max().item()
-                    median_entropy = valid_entropy.median().item()
-                    std_entropy = valid_entropy.std().item() if valid_entropy.numel() > 1 else 0.0
-                    has_nodule = True
-                    
-                    uncertainty_score = 0.6 * avg_entropy + 0.3 * max_entropy + 0.1 * std_entropy
-                else:
-                    avg_entropy = 0.0
-                    max_entropy = 0.0
-                    median_entropy = 0.0
-                    std_entropy = 0.0
-                    has_nodule = False
-                    uncertainty_score = 0.0
-                
+            nodule_entropy = uncertainty_info['nodule_entropy']
+            foreground_mask = uncertainty_info['foreground_mask']
+            
+            sample_scores = estimator.compute_sample_scores(
+                nodule_entropy,
+                foreground_mask,
+                weight_avg=0.6,
+                weight_max=0.3,
+                weight_std=0.1
+            )
+            
+            for i, score_info in enumerate(sample_scores):
                 sample_info = {
                     'batch_idx': batch_idx,
                     'sample_in_batch': i,
-                    'has_nodule': has_nodule,
-                    'avg_entropy': avg_entropy,
-                    'max_entropy': max_entropy,
-                    'median_entropy': median_entropy,
-                    'std_entropy': std_entropy,
-                    'uncertainty_score': uncertainty_score,
+                    'has_nodule': score_info['has_nodule'],
+                    'avg_entropy': score_info['avg_entropy'],
+                    'max_entropy': score_info['max_entropy'],
+                    'median_entropy': score_info['std_entropy'] if score_info['num_foreground_pixels'] > 1 else 0.0,
+                    'std_entropy': score_info['std_entropy'],
+                    'uncertainty_score': score_info['score'],
+                    'num_foreground_pixels': score_info['num_foreground_pixels'],
                     'avg_var': var_probs[i].mean().item() if var_probs.dim() == 4 else var_probs[i].item()
                 }
                 all_samples_info.append(sample_info)
@@ -156,41 +153,44 @@ def run_active_learning_cycle(
                     'batch_idx': batch_idx,
                     'sample_in_batch': i,
                     'entropy': nodule_entropy[i].cpu().numpy().tolist(),
-                    'mean_prob': mean_probs[i].cpu().numpy().tolist()
+                    'mean_prob': mean_probs[i].cpu().numpy().tolist(),
+                    'foreground_mask': foreground_mask[i].cpu().numpy().tolist()
                 }
                 all_uncertainty_maps.append(entropy_map)
     
-    all_samples_info.sort(key=lambda x: x['uncertainty_score'], reverse=True)
+    selection_results = estimator.select_high_uncertainty_samples(
+        all_samples_info,
+        select_percentile=select_percentile,
+        select_top_k=select_top_k
+    )
     
-    if select_top_k is not None:
-        num_to_select = min(select_top_k, len(all_samples_info))
-    else:
-        num_to_select = max(1, int(len(all_samples_info) * (100 - select_percentile) / 100))
-    
-    selected_samples = all_samples_info[:num_to_select]
+    selected_samples = selection_results['selected']
     
     print("\n" + "-"*60)
     print("Uncertainty Estimation Results")
     print("-"*60)
-    print(f"Total samples analyzed: {len(all_samples_info)}")
-    print(f"Selected for annotation: {len(selected_samples)} (top {(100-select_percentile) if select_top_k is None else select_top_k/len(all_samples_info)*100:.0f}%)")
+    print(f"Total samples analyzed: {selection_results['num_with_nodule'] + selection_results['num_without_nodule']}")
+    print(f"Samples with predicted nodules: {selection_results['num_with_nodule']}")
+    print(f"Selected for annotation: {selection_results['num_selected']} (only from samples with nodules)")
+    print(f"Selection from top: {100-select_percentile}% highest uncertainty")
     
     if selected_samples:
-        selected_scores = [s['uncertainty_score'] for s in selected_samples]
-        all_scores = [s['uncertainty_score'] for s in all_samples_info if s['uncertainty_score'] > 0]
+        selected_scores = [s['score'] for s in selected_samples]
+        all_scores = [s['score'] for s in all_samples_info if s['has_nodule'] and s['score'] > 0]
         
         print(f"\nSelected samples statistics:")
         print(f"  Avg uncertainty score: {np.mean(selected_scores):.4f}")
-        print(f"  Max uncertainty score: {selected_scores[0]:.4f}")
-        print(f"  Min uncertainty score: {selected_scores[-1]:.4f}")
+        print(f"  Max uncertainty score: {selected_scores[0]['score']:.4f}")
+        print(f"  Min uncertainty score: {selected_scores[-1]['score']:.4f}")
+        print(f"  Avg foreground pixels: {np.mean([s['num_foreground_pixels'] for s in selected_samples]):.1f}")
         
         if all_scores:
-            print(f"\nAll samples statistics (non-zero uncertainty):")
+            print(f"\nAll nodule samples statistics (non-zero uncertainty):")
             print(f"  Avg uncertainty score: {np.mean(all_scores):.4f}")
             print(f"  Max uncertainty score: {np.max(all_scores):.4f}")
         
         num_with_nodule = sum([1 for s in selected_samples if s['has_nodule']])
-        print(f"\nSamples with predicted nodules: {num_with_nodule}/{len(selected_samples)}")
+        print(f"\nSamples with predicted nodules in selection: {num_with_nodule}/{len(selected_samples)}")
     
     return {
         'selected_samples': selected_samples,

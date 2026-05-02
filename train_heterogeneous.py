@@ -20,6 +20,7 @@ from heterogeneous_branches import (
     DropoutUNet,
     KLConsistencyLoss,
     DiceWithBoundaryLoss,
+    BoundarySmoothLoss,
     StrongAugmentor,
     MonteCarloUncertaintyEstimator
 )
@@ -108,12 +109,14 @@ class HeterogeneousTrainer:
         consistency_weight=1.0,
         consistency_temperature=1.0,
         boundary_weight=0.3,
+        pseudo_boundary_weight=0.2,
         labeled_ratio=0.2
     ):
         self.model = model
         self.device = device
         self.num_classes = num_classes
         self.consistency_weight = consistency_weight
+        self.pseudo_boundary_weight = pseudo_boundary_weight
         self.labeled_ratio = labeled_ratio
         
         self.supervised_loss = DiceWithBoundaryLoss(
@@ -125,6 +128,12 @@ class HeterogeneousTrainer:
         self.consistency_loss = KLConsistencyLoss(
             temperature=consistency_temperature,
             from_logits=True
+        )
+        
+        self.pseudo_boundary_loss = BoundarySmoothLoss(
+            from_logits=True,
+            num_classes=num_classes,
+            edge_weight=2.0
         )
         
         self.strong_augmentor = StrongAugmentor(
@@ -253,6 +262,7 @@ class HeterogeneousTrainer:
         total_loss = 0.0
         total_supervised_loss = 0.0
         total_consistency_loss = 0.0
+        total_pseudo_boundary_loss = 0.0
         total_samples = 0
         
         if consistency_weight is None:
@@ -325,35 +335,67 @@ class HeterogeneousTrainer:
                     max_probs, _ = avg_pseudo_probs.max(dim=1, keepdim=True)
                     confidence_mask = (max_probs > 0.9).float()
                 
-                num_confident = confidence_mask.sum().clamp(min=1).item()
+                foreground_mask = (
+                    (avg_pseudo_probs > 0.5).float() 
+                    if self.num_classes == 2 and avg_pseudo_probs.size(1) == 1
+                    else (avg_pseudo_probs.argmax(dim=1, keepdim=True) > 0).float()
+                )
             
-            cons_unlabeled_1 = self.consistency_loss(
-                unlabeled_std_strong, 
-                unlabeled_std_weak.detach()
+            cons_weak_mutual_1 = self.consistency_loss(
+                unlabeled_std_weak, unlabeled_lw_weak.detach()
             )
-            cons_unlabeled_2 = self.consistency_loss(
-                unlabeled_lw_strong, 
-                unlabeled_lw_weak.detach()
+            cons_weak_mutual_2 = self.consistency_loss(
+                unlabeled_lw_weak, unlabeled_std_weak.detach()
             )
-            cons_unlabeled = (cons_unlabeled_1 + cons_unlabeled_2) * 0.5
+            cons_weak_mutual = (cons_weak_mutual_1 + cons_weak_mutual_2) * 0.5
             
-            cons_cross_1 = self.consistency_loss(
-                unlabeled_std_strong, 
-                unlabeled_lw_weak.detach()
+            cons_strong_mutual_1 = self.consistency_loss(
+                unlabeled_std_strong, unlabeled_lw_strong.detach()
             )
-            cons_cross_2 = self.consistency_loss(
-                unlabeled_lw_strong, 
-                unlabeled_std_weak.detach()
+            cons_strong_mutual_2 = self.consistency_loss(
+                unlabeled_lw_strong, unlabeled_std_strong.detach()
             )
-            cons_cross = (cons_cross_1 + cons_cross_2) * 0.5
+            cons_strong_mutual = (cons_strong_mutual_1 + cons_strong_mutual_2) * 0.5
+            
+            cons_aug_std = self.consistency_loss(
+                unlabeled_std_strong, unlabeled_std_weak.detach()
+            )
+            cons_aug_lw = self.consistency_loss(
+                unlabeled_lw_strong, unlabeled_lw_weak.detach()
+            )
+            cons_aug_same_branch = (cons_aug_std + cons_aug_lw) * 0.5
+            
+            cons_cross_aug_1 = self.consistency_loss(
+                unlabeled_std_strong, unlabeled_lw_weak.detach()
+            )
+            cons_cross_aug_2 = self.consistency_loss(
+                unlabeled_lw_strong, unlabeled_std_weak.detach()
+            )
+            cons_cross_aug = (cons_cross_aug_1 + cons_cross_aug_2) * 0.5
             
             consistency_loss_val = (
-                0.3 * cons_labeled + 
-                0.35 * cons_unlabeled + 
-                0.35 * cons_cross
+                0.2 * cons_labeled + 
+                0.25 * cons_weak_mutual + 
+                0.25 * cons_strong_mutual + 
+                0.15 * cons_aug_same_branch + 
+                0.15 * cons_cross_aug
             )
             
-            total_loss_val = supervised_loss + consistency_weight * consistency_loss_val
+            pseudo_boundary_loss_val = 0.0
+            if self.pseudo_boundary_weight > 0:
+                boundary_loss_std = self.pseudo_boundary_loss(
+                    unlabeled_std_strong, avg_pseudo_probs
+                )
+                boundary_loss_lw = self.pseudo_boundary_loss(
+                    unlabeled_lw_strong, avg_pseudo_probs
+                )
+                pseudo_boundary_loss_val = (boundary_loss_std + boundary_loss_lw) * 0.5
+            
+            total_loss_val = (
+                supervised_loss + 
+                consistency_weight * consistency_loss_val + 
+                self.pseudo_boundary_weight * pseudo_boundary_loss_val
+            )
             
             total_loss_val.backward()
             optimizer.step()
@@ -362,6 +404,7 @@ class HeterogeneousTrainer:
             total_loss += total_loss_val.item() * batch_size
             total_supervised_loss += supervised_loss.item() * batch_size
             total_consistency_loss += consistency_loss_val.item() * batch_size
+            total_pseudo_boundary_loss += pseudo_boundary_loss_val if isinstance(pseudo_boundary_loss_val, float) else pseudo_boundary_loss_val.item()
             total_samples += batch_size
             
             metrics.update(labeled_std, labeled_masks, from_logits=True)
@@ -370,18 +413,21 @@ class HeterogeneousTrainer:
                 'total_loss': f'{total_loss_val.item():.4f}',
                 'sup_loss': f'{supervised_loss.item():.4f}',
                 'cons_loss': f'{consistency_loss_val.item():.4f}',
+                'pseudo_bd_loss': f'{pseudo_boundary_loss_val:.4f}' if not isinstance(pseudo_boundary_loss_val, float) else f'{pseudo_boundary_loss_val:.4f}',
                 'dice': f'{metrics.total_dice / (batch_idx + 1):.4f}'
             })
         
         avg_loss = total_loss / total_samples if total_samples > 0 else 0
         avg_sup_loss = total_supervised_loss / total_samples if total_samples > 0 else 0
         avg_cons_loss = total_consistency_loss / total_samples if total_samples > 0 else 0
+        avg_pseudo_bd_loss = total_pseudo_boundary_loss / total_samples if total_samples > 0 else 0
         epoch_metrics = metrics.compute()
         
         return {
             'total_loss': avg_loss,
             'supervised_loss': avg_sup_loss,
             'consistency_loss': avg_cons_loss,
+            'pseudo_boundary_loss': avg_pseudo_bd_loss,
             'metrics': epoch_metrics
         }
     

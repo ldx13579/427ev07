@@ -790,67 +790,227 @@ class StrongAugmentor:
 
 
 class MonteCarloUncertaintyEstimator:
-    def __init__(self, model, num_classes=2, num_mc_samples=10):
+    def __init__(self, model, num_classes=2, num_mc_samples=10, use_both_branches=True):
         self.model = model
         self.num_classes = num_classes
         self.num_mc_samples = num_mc_samples
+        self.use_both_branches = use_both_branches
+        
+        self._is_heterogeneous = self._check_if_heterogeneous()
+    
+    def _check_if_heterogeneous(self):
+        return hasattr(self.model, 'standard_branch') and hasattr(self.model, 'lightweight_branch')
+    
+    def _logits_to_probs(self, logits):
+        if self.num_classes == 2 and logits.size(1) == 1:
+            return torch.sigmoid(logits)
+        else:
+            return F.softmax(logits, dim=1)
+    
+    def _compute_entropy(self, probs):
+        if self.num_classes == 2 and probs.size(1) == 1:
+            eps = 1e-7
+            p = torch.clamp(probs, eps, 1 - eps)
+            entropy = - (p * torch.log(p) + (1 - p) * torch.log(1 - p))
+        else:
+            eps = 1e-7
+            p = torch.clamp(probs, eps, 1 - eps)
+            entropy = - (p * torch.log(p)).sum(dim=1, keepdim=True)
+        return entropy
     
     def estimate(self, image_tensor, return_all_probs=False):
         original_mode = self.model.training
         self.model.train()
         
-        all_probs = []
+        all_probs_standard = []
+        all_probs_lightweight = []
         
         with torch.no_grad():
             for _ in range(self.num_mc_samples):
                 outputs = self.model(image_tensor, enable_dropout=True)
                 
-                if self.num_classes == 2 and outputs.size(1) == 1:
-                    probs = torch.sigmoid(outputs)
+                if isinstance(outputs, tuple):
+                    standard_out, lightweight_out = outputs
+                    probs_std = self._logits_to_probs(standard_out)
+                    probs_lw = self._logits_to_probs(lightweight_out)
+                    
+                    all_probs_standard.append(probs_std)
+                    all_probs_lightweight.append(probs_lw)
                 else:
-                    probs = F.softmax(outputs, dim=1)
-                
-                all_probs.append(probs)
+                    probs = self._logits_to_probs(outputs)
+                    all_probs_standard.append(probs)
+                    all_probs_lightweight.append(probs)
         
-        all_probs_tensor = torch.stack(all_probs, dim=0)
+        all_probs_std = torch.stack(all_probs_standard, dim=0)
+        all_probs_lw = torch.stack(all_probs_lightweight, dim=0)
         
-        mean_probs = all_probs_tensor.mean(dim=0)
+        mean_probs_std = all_probs_std.mean(dim=0)
+        mean_probs_lw = all_probs_lw.mean(dim=0)
         
-        if self.num_classes == 2 and mean_probs.size(1) == 1:
-            eps = 1e-7
-            p = torch.clamp(mean_probs, eps, 1 - eps)
-            entropy = - (p * torch.log(p) + (1 - p) * torch.log(1 - p))
+        if self.use_both_branches and self._is_heterogeneous:
+            mean_probs = (mean_probs_std + mean_probs_lw) * 0.5
         else:
-            eps = 1e-7
-            p = torch.clamp(mean_probs, eps, 1 - eps)
-            entropy = - (p * torch.log(p)).sum(dim=1, keepdim=True)
+            mean_probs = mean_probs_std
         
-        if self.num_classes == 2 and all_probs_tensor.size(2) == 1:
-            var_probs = all_probs_tensor.var(dim=0)
+        entropy_std = self._compute_entropy(mean_probs_std)
+        entropy_lw = self._compute_entropy(mean_probs_lw)
+        
+        if self.use_both_branches and self._is_heterogeneous:
+            entropy = (entropy_std + entropy_lw) * 0.5
         else:
-            var_probs = all_probs_tensor.var(dim=0).sum(dim=1, keepdim=True)
+            entropy = entropy_std
+        
+        if self.num_classes == 2 and all_probs_std.size(2) == 1:
+            var_std = all_probs_std.var(dim=0)
+            var_lw = all_probs_lw.var(dim=0)
+        else:
+            var_std = all_probs_std.var(dim=0).sum(dim=1, keepdim=True)
+            var_lw = all_probs_lw.var(dim=0).sum(dim=1, keepdim=True)
+        
+        if self.use_both_branches and self._is_heterogeneous:
+            var_probs = (var_std + var_lw) * 0.5
+        else:
+            var_probs = var_std
         
         if not original_mode:
             self.model.eval()
         
-        if return_all_probs:
-            return mean_probs, entropy, var_probs, all_probs_tensor
+        results = {
+            'mean_probs': mean_probs,
+            'mean_probs_standard': mean_probs_std,
+            'mean_probs_lightweight': mean_probs_lw,
+            'entropy': entropy,
+            'entropy_standard': entropy_std,
+            'entropy_lightweight': entropy_lw,
+            'variance': var_probs,
+            'variance_standard': var_std,
+            'variance_lightweight': var_lw
+        }
         
-        return mean_probs, entropy, var_probs
+        if return_all_probs:
+            results['all_probs_standard'] = all_probs_std
+            results['all_probs_lightweight'] = all_probs_lw
+        
+        return results
+    
+    def estimate_uncertainty_from_results(self, results, foreground_only=True):
+        mean_probs = results['mean_probs']
+        entropy = results['entropy']
+        
+        if foreground_only:
+            if self.num_classes == 2 and mean_probs.size(1) == 1:
+                foreground_mask = (mean_probs > 0.5).float()
+            else:
+                foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
+            
+            nodule_entropy = entropy * foreground_mask
+            nodule_variance = results['variance'] * foreground_mask
+        else:
+            nodule_entropy = entropy
+            nodule_variance = results['variance']
+            foreground_mask = torch.ones_like(entropy)
+        
+        return {
+            'nodule_entropy': nodule_entropy,
+            'nodule_variance': nodule_variance,
+            'foreground_mask': foreground_mask,
+            'entropy': entropy,
+            'variance': results['variance']
+        }
+    
+    def compute_sample_scores(
+        self, 
+        nodule_entropy, 
+        foreground_mask,
+        weight_avg=0.6,
+        weight_max=0.3,
+        weight_std=0.1
+    ):
+        batch_size = nodule_entropy.size(0)
+        sample_scores = []
+        
+        for i in range(batch_size):
+            sample_entropy = nodule_entropy[i]
+            sample_foreground = foreground_mask[i]
+            
+            num_foreground_pixels = sample_foreground.sum().item()
+            
+            if num_foreground_pixels < 1:
+                sample_scores.append({
+                    'index': i,
+                    'score': 0.0,
+                    'avg_entropy': 0.0,
+                    'max_entropy': 0.0,
+                    'std_entropy': 0.0,
+                    'num_foreground_pixels': 0,
+                    'has_nodule': False
+                })
+                continue
+            
+            valid_entropy = sample_entropy[sample_foreground > 0]
+            
+            avg_entropy = valid_entropy.mean().item()
+            max_entropy = valid_entropy.max().item()
+            std_entropy = valid_entropy.std().item() if valid_entropy.numel() > 1 else 0.0
+            
+            score = weight_avg * avg_entropy + weight_max * max_entropy + weight_std * std_entropy
+            
+            sample_scores.append({
+                'index': i,
+                'score': score,
+                'avg_entropy': avg_entropy,
+                'max_entropy': max_entropy,
+                'std_entropy': std_entropy,
+                'num_foreground_pixels': int(num_foreground_pixels),
+                'has_nodule': True
+            })
+        
+        return sample_scores
+    
+    def select_high_uncertainty_samples(
+        self, 
+        sample_scores, 
+        select_percentile=80,
+        select_top_k=None
+    ):
+        valid_scores = [s for s in sample_scores if s['has_nodule'] and s['score'] > 0]
+        no_nodule_scores = [s for s in sample_scores if not s['has_nodule']]
+        
+        valid_scores.sort(key=lambda x: x['score'], reverse=True)
+        
+        if select_top_k is not None:
+            num_to_select = min(select_top_k, len(valid_scores))
+        else:
+            num_to_select = max(1, int(len(sample_scores) * (100 - select_percentile) / 100))
+            num_to_select = min(num_to_select, len(valid_scores))
+        
+        selected = valid_scores[:num_to_select]
+        
+        return {
+            'selected': selected,
+            'all_scores': sample_scores,
+            'num_selected': len(selected),
+            'num_with_nodule': len(valid_scores),
+            'num_without_nodule': len(no_nodule_scores)
+        }
     
     def select_high_uncertainty_regions(
         self, 
         entropy, 
         mean_probs, 
         threshold_percentile=80,
-        min_region_size=10
+        foreground_only=True
     ):
-        if self.num_classes == 2 and mean_probs.size(1) == 1:
-            foreground_mask = (mean_probs > 0.5).float()
+        if foreground_only:
+            if self.num_classes == 2 and mean_probs.size(1) == 1:
+                foreground_mask = (mean_probs > 0.5).float()
+            else:
+                foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
+            
+            nodule_entropy = entropy * foreground_mask
         else:
-            foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
-        
-        nodule_entropy = entropy * foreground_mask
+            nodule_entropy = entropy
+            foreground_mask = torch.ones_like(entropy)
         
         batch_size = nodule_entropy.size(0)
         selected_masks = []
@@ -871,13 +1031,16 @@ class MonteCarloUncertaintyEstimator:
         
         return torch.stack(selected_masks)
     
-    def select_top_k_samples(self, entropy, mean_probs, k=20):
-        if self.num_classes == 2 and mean_probs.size(1) == 1:
-            foreground_mask = (mean_probs > 0.5).float()
+    def select_top_k_samples(self, entropy, mean_probs, k=20, foreground_only=True):
+        if foreground_only:
+            if self.num_classes == 2 and mean_probs.size(1) == 1:
+                foreground_mask = (mean_probs > 0.5).float()
+            else:
+                foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
+            
+            nodule_entropy = entropy * foreground_mask
         else:
-            foreground_mask = (mean_probs.argmax(dim=1, keepdim=True) > 0).float()
-        
-        nodule_entropy = entropy * foreground_mask
+            nodule_entropy = entropy
         
         batch_size = nodule_entropy.size(0)
         sample_scores = []
@@ -910,7 +1073,7 @@ def get_heterogeneous_model(n_channels=1, n_classes=2, dropout_rate=0.2):
     )
 
 
-def get_lightweight_model(n_channels=1, n_classes=2, dropout_rate=0.0):
+def get_lightweight_model(n_channels=1, n_classes=2, dropout_rate=0.2):
     return LightweightUNet(
         n_channels=n_channels,
         n_classes=n_classes,
